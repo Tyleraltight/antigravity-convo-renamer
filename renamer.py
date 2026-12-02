@@ -670,18 +670,39 @@ def _has_incomplete_translation(res, allowlist):
 
 
 def _find_agy_cli(explicit=None):
-    """Locate agy CLI if installed; returns None when absent."""
-    candidates = [explicit] if explicit else [
-        shutil.which("agy"),
+    """Locate agy CLI if installed, preferring native .exe over .cmd/.bat shims."""
+    if explicit:
+        return explicit if os.path.isfile(explicit) else None
+    exe_candidates = [
         os.path.expandvars(r"%LOCALAPPDATA%\agy\bin\agy.exe"),
-        os.path.expanduser(r"~\.local\bin\agy"),
-        os.path.expanduser(r"~\.gemini\antigravity\bin\agy.cmd"),
+        os.path.expanduser(r"~\.local\bin\agy.exe"),
         os.path.expanduser(r"~\.gemini\antigravity\bin\agy.exe"),
     ]
-    for cand in candidates:
+    for cand in exe_candidates:
+        if cand and os.path.isfile(cand):
+            return cand
+    which_agy = shutil.which("agy")
+    if which_agy and os.path.isfile(which_agy):
+        if which_agy.lower().endswith((".cmd", ".bat")):
+            sibling_exe = os.path.splitext(which_agy)[0] + ".exe"
+            if os.path.isfile(sibling_exe):
+                return sibling_exe
+        return which_agy
+    for cand in (
+        os.path.expanduser(r"~\.local\bin\agy"),
+        os.path.expanduser(r"~\.gemini\antigravity\bin\agy.cmd"),
+    ):
         if cand and os.path.isfile(cand):
             return cand
     return None
+
+
+def _parse_llm_json_response(raw_text):
+    """Parse inner JSON payload from agy output, stripping optional markdown fences."""
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
+    return json.loads(cleaned or "{}")
 
 
 def _llm_summarize_theme_with_status(current_title, turns, cfg):
@@ -695,13 +716,19 @@ def _llm_summarize_theme_with_status(current_title, turns, cfg):
     if not agy_bin:
         return "error", None
     recent_snippets = [t["text"][:400] for t in turns[-5:]]
+    has_cjk_title = bool(re.search(r"[\u4e00-\u9fff]", current_title or ""))
+    keep_rule = (
+        "Keep existing Chinese title only if it still accurately summarizes the messages (`action: keep`). "
+        if has_cjk_title
+        else "Current title is non-Chinese; always `rename` it into concise Simplified Chinese unless it is a pure technical identifier. "
+    )
     prompt = (
-        "Summarize the core topic of these user messages into one concise Chinese title "
-        "(<= 9 Chinese characters, or <= 15 ASCII chars if purely technical). "
-        "Keep existing topic if already accurate (`action: keep`). "
-        "Return strict JSON only: {\"action\":\"keep\"|\"rename\",\"theme\":\"...\"}.\n\n"
-        f"Current title: {current_title}\n"
-        f"Messages: {json.dumps(recent_snippets, ensure_ascii=False)}"
+        "Summarize the core topic of these user messages into one concise Simplified Chinese title "
+        "(<= 9 Chinese characters; keep short tech acronyms like API/MCP/UI if needed, never output a full English phrase). "
+        + keep_rule
+        + "Return strict JSON only: {\"action\":\"keep\"|\"rename\",\"theme\":\"...\"}. "
+        + f"Current title: {current_title} | "
+        + f"Messages: {json.dumps(recent_snippets, ensure_ascii=False)}"
     )
     env = os.environ.copy()
     env["AGY_RENAMER_WORKER"] = "1"
@@ -728,22 +755,24 @@ def _llm_summarize_theme_with_status(current_title, turns, cfg):
                 timeout=35,
             )
         if proc.returncode != 0:
+            logger.warning("agy LLM failed rc=%s stderr=%s", proc.returncode, (proc.stderr or "")[:200])
             return "error", None
         envelope = json.loads((proc.stdout or "").strip() or "{}")
         if envelope.get("status") != "SUCCESS":
+            logger.warning("agy LLM non-success status=%s", envelope.get("status"))
             return "error", None
-        inner = json.loads(envelope.get("response") or "{}")
-        if inner.get("action") == "keep":
+        inner = _parse_llm_json_response(envelope.get("response"))
+        if inner.get("action") == "keep" and has_cjk_title:
             return "keep", None
         theme = str(inner.get("theme") or "").strip()
         theme = re.sub(r"^\d{4}[｜|]\s*", "", theme).strip(" ｜|-_:：")
         if not theme:
-            return "keep", None
+            return ("keep", None) if has_cjk_title else ("error", None)
         if re.search(r"[\u4e00-\u9fff]", theme):
             return "rename", compact_chinese_or_mixed(theme, cfg["max_cjk_units"])
         return "rename", compact_english(theme, cfg["max_eng_chars"])
     except Exception as exc:
-        logger.debug("Optional agy LLM fallback skipped: %s", exc)
+        logger.warning("Optional agy LLM fallback skipped: %s", exc)
     return "error", None
 
 

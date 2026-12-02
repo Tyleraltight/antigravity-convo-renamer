@@ -300,6 +300,20 @@ class TestOilAgyTitleFeatures(unittest.TestCase):
                 self.assertEqual((renamed, skipped), (1, 0))
                 self.assertEqual(captured_payloads[-1]["annotations"]["title"], "1202｜MCP迁移修复")
 
+    def test_find_agy_cli_prefers_exe_over_cmd_shim_and_parses_fenced_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd_path = os.path.join(tmp, "agy.cmd")
+            exe_path = os.path.join(tmp, "agy.exe")
+            open(cmd_path, "w").close()
+            open(exe_path, "w").close()
+            with mock.patch.object(renamer.os.path, "expandvars", return_value=os.path.join(tmp, "missing.exe")), \
+                 mock.patch.object(renamer.os.path, "expanduser", return_value=os.path.join(tmp, "missing2.exe")), \
+                 mock.patch.object(renamer.shutil, "which", return_value=cmd_path):
+                self.assertEqual(renamer._find_agy_cli(), exe_path)
+
+        parsed = renamer._parse_llm_json_response('```json\n{"action":"rename","theme":"猪角色设计"}\n```')
+        self.assertEqual(parsed["theme"], "猪角色设计")
+
 
 if __name__ == "__main__":
     unittest.main()
