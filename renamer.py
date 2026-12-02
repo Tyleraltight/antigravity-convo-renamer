@@ -684,13 +684,16 @@ def _find_agy_cli(explicit=None):
     return None
 
 
-def _llm_summarize_theme(current_title, turns, cfg):
-    """Optionally summarize conversation theme via `agy -p --model gemini-4-hydrogen-low`."""
+def _llm_summarize_theme_with_status(current_title, turns, cfg):
+    """
+    Optionally summarize conversation theme via `agy -p`.
+    Returns (status, theme_or_None) where status is 'rename', 'keep', or 'error'.
+    """
     if cfg.get("llm_mode") != "auto" or not turns:
-        return None
+        return "error", None
     agy_bin = _find_agy_cli(cfg.get("agy_bin"))
     if not agy_bin:
-        return None
+        return "error", None
     recent_snippets = [t["text"][:400] for t in turns[-5:]]
     prompt = (
         "Summarize the core topic of these user messages into one concise Chinese title "
@@ -725,19 +728,29 @@ def _llm_summarize_theme(current_title, turns, cfg):
                 timeout=35,
             )
         if proc.returncode != 0:
-            return None
+            return "error", None
         envelope = json.loads((proc.stdout or "").strip() or "{}")
         if envelope.get("status") != "SUCCESS":
-            return None
+            return "error", None
         inner = json.loads(envelope.get("response") or "{}")
         if inner.get("action") == "keep":
-            return None
+            return "keep", None
         theme = str(inner.get("theme") or "").strip()
-        if theme:
-            return compact_chinese_or_mixed(theme, cfg["max_cjk_units"])
+        theme = re.sub(r"^\d{4}[｜|]\s*", "", theme).strip(" ｜|-_:：")
+        if not theme:
+            return "keep", None
+        if re.search(r"[\u4e00-\u9fff]", theme):
+            return "rename", compact_chinese_or_mixed(theme, cfg["max_cjk_units"])
+        return "rename", compact_english(theme, cfg["max_eng_chars"])
     except Exception as exc:
         logger.debug("Optional agy LLM fallback skipped: %s", exc)
-    return None
+    return "error", None
+
+
+def _llm_summarize_theme(current_title, turns, cfg):
+    """Optionally summarize conversation theme via `agy -p --model gemini-4-hydrogen-low`."""
+    _, theme = _llm_summarize_theme_with_status(current_title, turns, cfg)
+    return theme
 
 
 def translate_and_compact(raw_title, cfg=None):
@@ -1091,13 +1104,38 @@ def run_rename_pass(
                 existing_mmdd = m.group(1)
                 existing_theme = m.group(2).strip()
                 if not needs_upgrade(existing_theme, cfg["max_cjk_units"], cfg["max_eng_chars"]):
-                    skipped_count += 1
-                    continue
-                new_theme = translate_and_compact(existing_theme, cfg)
-                if not new_theme or new_theme.lower() in ("hi", "hello", ""):
-                    skipped_count += 1
-                    continue
-                new_name = f"{existing_mmdd}｜{new_theme}"
+                    new_theme = None
+                    if target_cid and turns and cfg.get("llm_mode") == "auto":
+                        llm_status, llm_theme = _llm_summarize_theme_with_status(existing_theme, turns, cfg)
+                        if llm_status == "rename" and llm_theme and llm_theme != existing_theme:
+                            new_theme = llm_theme
+                        elif llm_status == "keep" and not dry_run and fp:
+                            state.update(
+                                last_seen_title=curr_name,
+                                last_generated_title=state.get("last_generated_title") or curr_name,
+                                last_fingerprint=fp,
+                                last_turn_id=latest_id or state.get("last_turn_id"),
+                                updated_at=int(time.time()),
+                            )
+                            write_thread_state(cid, state, state_dir)
+                    if not new_theme:
+                        skipped_count += 1
+                        continue
+                    new_name = f"{existing_mmdd}｜{new_theme}"
+                else:
+                    new_theme = translate_and_compact(existing_theme, cfg)
+                    if (
+                        not re.search(r"[\u4e00-\u9fff]", new_theme)
+                        and turns
+                        and cfg.get("llm_mode") == "auto"
+                    ):
+                        llm_theme = _llm_summarize_theme(existing_theme, turns, cfg)
+                        if llm_theme:
+                            new_theme = llm_theme
+                    if not new_theme or new_theme.lower() in ("hi", "hello", ""):
+                        skipped_count += 1
+                        continue
+                    new_name = f"{existing_mmdd}｜{new_theme}"
             else:
                 new_theme = translate_and_compact(curr_name, cfg)
                 # Optional lightweight LLM fallback when static dictionary leaves raw English & agy CLI exists

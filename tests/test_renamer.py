@@ -218,6 +218,88 @@ class TestOilAgyTitleFeatures(unittest.TestCase):
             finally:
                 renamer._get_kernel32().CloseHandle(h1)
 
+    def test_prefixed_title_resummarizes_only_in_single_cid_hook_mode(self):
+        cid = "11111111-1111-1111-1111-111111111111"
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "conversation_summaries.db")
+            ann_dir = os.path.join(tmp, "annotations")
+            brain_dir = os.path.join(tmp, "brain")
+            state_dir = os.path.join(tmp, "state")
+            os.makedirs(ann_dir)
+            log_dir = os.path.join(brain_dir, cid, ".system_generated", "logs")
+            os.makedirs(log_dir)
+            with open(os.path.join(log_dir, "transcript.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 0, "content": "Init plugin"}) + "\n")
+                f.write(json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 4, "content": "Migrate OpenDesign MCP into Magpie"}) + "\n")
+
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT, title TEXT, workspace_uris TEXT, project_id TEXT, "
+                "parent_conversation_id TEXT, nesting_depth INTEGER)"
+            )
+            conn.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)", (cid, "1202｜插件配置", '["file:///e:/P"]', "p1", "", 0))
+            conn.commit()
+            conn.close()
+
+            cfg_path = os.path.join(tmp, "rules.json")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump({"llm_mode": "auto"}, f)
+
+            captured_payloads = []
+
+            class FakeResp:
+                status = 200
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+                def read(self): return b"{}"
+
+            class FakeOpener:
+                def open(self, req, timeout=5):
+                    captured_payloads.append(json.loads(req.data.decode("utf-8")))
+                    return FakeResp()
+
+            # 1) Full batch scan (target_cid=None) must NOT call LLM on healthy prefixed title
+            with mock.patch.object(renamer, "build_local_opener", return_value=FakeOpener()), \
+                 mock.patch.object(renamer, "probe_language_server", return_value=(123, "tok", "https://127.0.0.1:9999")), \
+                 mock.patch.object(renamer, "_llm_summarize_theme_with_status") as llm_mock:
+                renamed, skipped, ok = renamer.run_rename_pass(
+                    config_path=cfg_path, db_path=db_path, pb_path=os.path.join(tmp, "missing.pb"),
+                    annotations_dir=ann_dir, brain_dir=brain_dir, state_dir=state_dir,
+                )
+                self.assertTrue(ok)
+                self.assertEqual((renamed, skipped), (0, 1))
+                self.assertEqual(llm_mock.call_count, 0)
+
+            # 2) Single-cid hook returning 'keep' persists fingerprint without RPC call
+            with mock.patch.object(renamer, "build_local_opener", return_value=FakeOpener()), \
+                 mock.patch.object(renamer, "probe_language_server", return_value=(123, "tok", "https://127.0.0.1:9999")), \
+                 mock.patch.object(renamer, "_llm_summarize_theme_with_status", return_value=("keep", None)) as llm_mock:
+                renamed, skipped, ok = renamer.run_rename_pass(
+                    config_path=cfg_path, target_cid=cid, db_path=db_path, pb_path=os.path.join(tmp, "missing.pb"),
+                    annotations_dir=ann_dir, brain_dir=brain_dir, state_dir=state_dir,
+                )
+                self.assertTrue(ok)
+                self.assertEqual((renamed, skipped), (0, 1))
+                self.assertEqual(llm_mock.call_count, 1)
+                saved = renamer.read_thread_state(cid, state_dir)
+                self.assertEqual(saved.get("last_turn_id"), "4")
+                self.assertTrue(saved.get("last_fingerprint"))
+
+            # 3) New turn shifting topic + 'rename' updates prefixed title
+            with open(os.path.join(log_dir, "transcript.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 8, "content": "Fix OpenDesign headless pipe"}) + "\n")
+            with mock.patch.object(renamer, "build_local_opener", return_value=FakeOpener()), \
+                 mock.patch.object(renamer, "probe_language_server", return_value=(123, "tok", "https://127.0.0.1:9999")), \
+                 mock.patch.object(renamer, "_llm_summarize_theme_with_status", return_value=("rename", "MCP迁移修复")):
+                renamed, skipped, ok = renamer.run_rename_pass(
+                    config_path=cfg_path, target_cid=cid, db_path=db_path, pb_path=os.path.join(tmp, "missing.pb"),
+                    annotations_dir=ann_dir, brain_dir=brain_dir, state_dir=state_dir,
+                )
+                self.assertTrue(ok)
+                self.assertEqual((renamed, skipped), (1, 0))
+                self.assertEqual(captured_payloads[-1]["annotations"]["title"], "1202｜MCP迁移修复")
+
 
 if __name__ == "__main__":
     unittest.main()
