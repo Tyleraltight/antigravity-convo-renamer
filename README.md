@@ -37,10 +37,10 @@ Instead of truncating mid-word, the compaction engine:
   <img src="./assets/readme/workflow.svg" width="100%" alt="Four-stage rename pipeline: Hub and PID discovery, safe protobuf scan, semantic sidebar compaction, and loopback RPC write">
 </p>
 
-1. **Antigravity 2.34+ Daemon Discovery**: Starting in Antigravity `2.34.0`, `language_server.exe` stopped passing `--csrf_token` on the command line and moved endpoint discovery to `~/.gemini/antigravity/daemon/hub_*.json`. The renamer inspects `hub_*.json` newest-first (with legacy CLI fallback), verifies the PID is alive and is `language_server`, confirms the port is listening on loopback (`127.0.0.1` / `::1`), and probes `GetAllCascadeTrajectories`.
-2. **Proxy-Free Localhost RPC**: Uses `urllib.request.ProxyHandler({})` so local proxy tools (`HTTP_PROXY` / `HTTPS_PROXY` / WinINET) cannot intercept localhost requests or capture `x-codeium-csrf-token`.
-3. **Bounds-Checked Protobuf Reader**: Safely reads `~/.gemini/antigravity/agyhub_summaries_proto.pb` with 64-bit varint overflow checks and wire-type validation, skipping placeholder chats (`New Conversation`, `New Chat`, subagent empty titles).
-4. **Silent Background Scheduling**: `scripts/run_silent.vbs` runs hidden via `wscript.exe`, waits synchronously to forward real exit codes to Windows Task Scheduler, and uses a Windows Named Mutex (`Local\AntigravityAutoConvoRename`) to block overlapping runs.
+1. **Non-Blocking `Stop` Hook + 15-Min Polling**: Includes `plugin/hooks.json` so Antigravity Desktop triggers `renamer.py hook` at the end of every turn (~60ms detached background dispatch) while Windows Task Scheduler acts as a 15-minute safety net.
+2. **Read-Only SQLite + Protobuf Merge**: Queries `conversation_summaries.db` (`?mode=ro`) to skip subagents (`nesting_depth > 0`) and archived chats, while merging `agyhub_summaries_proto.pb` for creation timestamps.
+3. **Manual-Title Lock & Conflict Prevention**: Tracks per-thread baselines in `plugin_data/antigravity-convo-renamer/threads/<id>.json`. Manual sidebar edits automatically lock the thread (`--lock` / `--unlock` also supported); same-project duplicates are disambiguated (`-2`); confirmation-only turns (`ok`, `thanks`, `继续`) are skipped via SHA-256 turn snapshots.
+4. **Antigravity 2.34+ Daemon Discovery & Optional `agy` LLM Fallback**: Discovers live `language_server` endpoints from `daemon/hub_*.json` with PID/loopback checks and `ProxyHandler({})` proxy bypass. When `agy` CLI is installed (`llm_mode: "auto"`), optionally invokes `agy -p --model gemini-4-hydrogen-low` for unfamiliar English titles; otherwise uses zero-quota deterministic compaction.
 
 ---
 
@@ -135,7 +135,7 @@ python renamer.py --config .\my-rules.json --dry-run
 ## Logs & Verification
 
 - Rotating logs are written to `~\.gemini\antigravity\logs\auto_rename.log` (`1 MB` x 3 backups).
-- Run the unit test suite (`9` tests covering protobuf bounds, stale PID/loopback filtering, proxy bypass, sidebar compaction, custom JSON rules, and Windows mutex re-entrancy):
+- Run the unit test suite (`13` tests covering protobuf bounds, SQLite subagent/archived filtering, manual-lock/confirmation skip, project conflict disambiguation, Stop Hook dispatch, stale PID/loopback filtering, proxy bypass, sidebar compaction, custom JSON rules, and Windows mutex re-entrancy):
 
 ```powershell
 python -m unittest discover -s tests -v

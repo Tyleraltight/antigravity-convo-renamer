@@ -37,10 +37,10 @@ Antigravity 自动生成的英文标题往往很长（`Project Architecture Revi
   <img src="./assets/readme/workflow.svg" width="100%" alt="四阶段重命名流程：Hub 与 PID 发现、安全 Protobuf 扫描、语义宽度压缩、回环 RPC 写入">
 </p>
 
-1. **Antigravity 2.34+ 服务发现**：自 Antigravity `2.34.0` 起，`language_server.exe` 不再通过命令行传递 `--csrf_token`，端点信息改为写入 `~/.gemini/antigravity/daemon/hub_*.json`。本工具按修改时间从新到旧读取 `hub_*.json`（保留旧版命令行兜底），校验 PID 存活且进程名为 `language_server`，确认端口只监听在回环地址（`127.0.0.1` / `::1`），再探测 `GetAllCascadeTrajectories` 是否可用。
-2. **绕过代理的本地 RPC**：使用 `urllib.request.ProxyHandler({})`，本机代理工具（`HTTP_PROXY` / `HTTPS_PROXY` / WinINET）无法拦截发往本地的请求，也就拿不到 `x-codeium-csrf-token`。
-3. **带边界检查的 Protobuf 读取**：读取 `~/.gemini/antigravity/agyhub_summaries_proto.pb` 时校验 64 位 varint 溢出与 wire type，并跳过占位会话（`New Conversation`、`New Chat`、子代理空标题）。
-4. **静默后台调度**：`scripts/run_silent.vbs` 通过 `wscript.exe` 隐藏运行，同步等待并把真实退出码回传给任务计划程序；同时用 Windows 命名互斥量（`Local\AntigravityAutoConvoRename`）阻止多个实例重叠运行。
+1. **非阻塞 `Stop` Hook + 15 分钟计划任务兜底**：内置 `plugin/hooks.json`，每轮对话结束由 `renamer.py hook` 在约 60ms 内派生脱离会话的后台 worker 即时重命名，并保留 Windows 计划任务每 15 分钟兜底。
+2. **只读 SQLite + Protobuf 双源融合**：以只读 URI 查询 `conversation_summaries.db` 精准过滤子代理（`nesting_depth > 0`）与已归档会话，并结合 `agyhub_summaries_proto.pb` 保留原始创建时间。
+3. **手改自动锁定与同项目防重名**：在 `plugin_data/antigravity-convo-renamer/threads/<id>.json` 记录基线，检测到手动改名自动锁定（也支持 `--lock` / `--unlock`）；同项目重名自动追加 `-2` 区分；纯确认回复（「好的」「继续」「ok」）结合 SHA-256 指纹跳过。
+4. **Antigravity 2.34+ 服务发现与可选 `agy` 轻量模型**：通过 `daemon/hub_*.json` + PID/回环校验 + `ProxyHandler({})` 绕过代理实时热更新；当本机装有 `agy` CLI（`llm_mode: "auto"`）时可选调用 `agy -p --model gemini-4-hydrogen-low`，否则无缝走零额度本地规则压缩。
 
 ---
 
@@ -135,7 +135,7 @@ python renamer.py --config .\my-rules.json --dry-run
 ## 日志与验证
 
 - 滚动日志写入 `~\.gemini\antigravity\logs\auto_rename.log`（单文件 `1 MB`，保留 3 份备份）。
-- 运行单元测试（共 `9` 项，覆盖 Protobuf 边界、陈旧 PID 与非回环端口过滤、代理绕过、侧边栏压缩、自定义 JSON 规则、Windows 互斥量防重入）：
+- 运行单元测试（共 `13` 项，覆盖 Protobuf 边界、SQLite 子代理/归档过滤、手改锁定/纯确认跳过、同项目防重名、Stop Hook 派生、陈旧 PID 与非回环端口过滤、代理绕过、侧边栏压缩、自定义 JSON 规则、Windows 互斥量防重入）：
 
 ```powershell
 python -m unittest discover -s tests -v

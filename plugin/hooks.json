@@ -1,0 +1,11 @@
+{
+  "antigravity-convo-renamer": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python ../renamer.py hook",
+        "timeout": 10
+      }
+    ]
+  }
+}

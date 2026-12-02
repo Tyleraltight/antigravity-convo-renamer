@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
+import io
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -35,7 +37,7 @@ class TestProtobufSafety(unittest.TestCase):
         f2 = f1 + f17
         cid = "11111111-1111-1111-1111-111111111111"
         sub = b"\x0a" + bytes([len(cid)]) + cid.encode() + b"\x12" + bytes([len(f2)]) + f2
-        rec = renamer._extract_conversation_record(sub)
+        rec = renamer._extract_pb_record(sub)
         self.assertIsNotNone(rec)
         self.assertEqual(rec["curr_name"], "Test")
         self.assertIn("file:///e:/Demo", rec["proj_info"])
@@ -93,11 +95,9 @@ class TestCompactionAndRules(unittest.TestCase):
         en = renamer.translate_and_compact("Unknown Library Migration Guide", cfg)
         self.assertLessEqual(len(en), cfg["max_eng_chars"])
 
-        # Mixed CJK + uppercase acronym must never hit ASCII isupper() slice
         mixed = renamer.translate_and_compact("综合整理IT与非IT两份求职简历", cfg)
         self.assertTrue(mixed.endswith("求职简历"))
 
-        # Slash-command raw prompt fallback strips boilerplate cleanly
         raw_cmd = renamer.translate_and_compact(
             "/start 请在当前电商项目中同步接入 2.75% 的在线支付手续费（Stripe 附加费），要求如下：",
             cfg,
@@ -139,10 +139,72 @@ class TestCompactionAndRules(unittest.TestCase):
             log_dir = os.path.join(tmp, cid, ".system_generated", "logs")
             os.makedirs(log_dir)
             with open(os.path.join(log_dir, "transcript.jsonl"), "w", encoding="utf-8") as f:
-                f.write(json.dumps({"type": "USER_INPUT", "content": "Hello world"}) + "\n")
+                f.write(json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Hello world"}) + "\n")
                 f.write('{"type": "USER_INPUT", "content": "truncated\n')
-            with mock.patch.object(renamer, "BRAIN_DIR", tmp):
-                self.assertEqual(renamer.get_user_prompts(cid), "Hello world")
+            self.assertEqual(renamer.get_user_prompts(cid, brain_dir=tmp), "Hello world")
+
+
+class TestOilAgyTitleFeatures(unittest.TestCase):
+    def test_sqlite_loads_subagent_and_archived_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "conversation_summaries.db")
+            ann_dir = os.path.join(tmp, "annotations")
+            os.makedirs(ann_dir)
+            cid_main = "11111111-1111-1111-1111-111111111111"
+            cid_sub = "22222222-2222-2222-2222-222222222222"
+            cid_arch = "33333333-3333-3333-3333-333333333333"
+            with open(os.path.join(ann_dir, f"{cid_arch}.pbtxt"), "w", encoding="utf-8") as f:
+                f.write('title:"Archived Chat" archived:true')
+
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT, title TEXT, workspace_uris TEXT, project_id TEXT, "
+                "parent_conversation_id TEXT, nesting_depth INTEGER)"
+            )
+            conn.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)", (cid_main, "Main Chat", '["file:///e:/P"]', "p1", "", 0))
+            conn.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)", (cid_sub, "Subagent", '["file:///e:/P"]', "p1", cid_main, 1))
+            conn.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)", (cid_arch, "Archived Chat", '["file:///e:/P"]', "p1", "", 0))
+            conn.commit()
+            conn.close()
+
+            recs = {r["cid"]: r for r in renamer.load_conversations(db_path=db_path, pb_path=os.path.join(tmp, "missing.pb"), annotations_dir=ann_dir)}
+            self.assertFalse(recs[cid_main]["is_subagent"])
+            self.assertFalse(recs[cid_main]["archived"])
+            self.assertTrue(recs[cid_sub]["is_subagent"])
+            self.assertTrue(recs[cid_arch]["archived"])
+
+    def test_project_conflict_disambiguation(self):
+        titles = {"proj1": {"1122｜项目架构审查": {"cid-a"}}}
+        resolved = renamer.resolve_project_conflict("1122｜项目架构审查", "cid-b", "proj1", titles)
+        self.assertEqual(resolved, "1122｜项目架构审查-2")
+        self.assertEqual(renamer.resolve_project_conflict("1122｜项目架构审查", "cid-a", "proj1", titles), "1122｜项目架构审查")
+
+    def test_confirmation_only_turn_detection(self):
+        turns = [
+            {"id": "0", "text": "Implement login flow"},
+            {"id": "2", "text": "好的"},
+        ]
+        self.assertTrue(renamer.is_confirmation_only_turn(turns, {"last_turn_id": "0", "confirmation_skips": 0}))
+        self.assertFalse(renamer.is_confirmation_only_turn(turns, {"last_turn_id": "0", "confirmation_skips": 2}))
+
+    def test_stop_hook_dispatch_spawns_worker_and_blocks_recursion(self):
+        cid = "11111111-1111-1111-1111-111111111111"
+        payload = json.dumps({"hookEventName": "Stop", "conversationId": cid, "fullyIdle": True})
+        with mock.patch.object(sys, "stdin", io.StringIO(payload)), \
+             mock.patch.object(sys, "stdout", io.StringIO()), \
+             mock.patch.object(renamer.subprocess, "Popen") as popen_mock:
+            rc = renamer.dispatch_stop_hook()
+            self.assertEqual(rc, 0)
+            self.assertEqual(popen_mock.call_count, 1)
+            self.assertIn(cid, popen_mock.call_args[0][0])
+
+        with mock.patch.dict(os.environ, {"AGY_RENAMER_WORKER": "1"}), \
+             mock.patch.object(sys, "stdout", io.StringIO()), \
+             mock.patch.object(renamer.subprocess, "Popen") as popen_mock:
+            rc = renamer.dispatch_stop_hook()
+            self.assertEqual(rc, 0)
+            self.assertEqual(popen_mock.call_count, 0)
 
     def test_single_instance_mutex_blocks_reentry(self):
         if os.name != "nt":

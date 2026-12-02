@@ -1,0 +1,9 @@
+{
+  "name": "antigravity-convo-renamer",
+  "displayName": "Antigravity Convo Renamer",
+  "version": "0.2.0",
+  "description": "Automatically organize Antigravity sidebar titles into compact MMDD | theme labels via Stop Hook and 15-min polling, with manual-edit lock and duplicate protection.",
+  "author": {
+    "name": "Tyler"
+  }
+}

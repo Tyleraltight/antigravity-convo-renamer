@@ -3,23 +3,32 @@
 Antigravity Conversation Renamer.
 - Formats sidebar conversation titles as compact 'MMDD|<concise theme>' labels
   within <= 10 Chinese chars (20 display units) or <= 15 ASCII chars.
-- Supports optional per-workspace rules and custom phrase mappings via rules.json.
-- Discovers live language_server endpoints via daemon/hub_*.json (Antigravity 2.34+)
-  with legacy CLI --csrf_token fallback, strict PID/loopback ownership checks, and
-  proxy-free localhost RPC updates.
+- Supports Stop Hook event-driven background execution (60ms non-blocking dispatch)
+  as well as 15-minute Windows Task Scheduler polling.
+- Reads conversation_summaries.db (read-only SQLite) + agyhub_summaries_proto.pb
+  to filter subagents/archived chats, detect manual renames (auto-lock), skip
+  confirmation-only turns via SHA-256 snapshots, and avoid same-project duplicates.
+- Optionally uses `agy -p --model gemini-4-hydrogen-low` when `agy` CLI is available,
+  falling back seamlessly to zero-quota deterministic compaction.
 """
 
 import argparse
 import ctypes
 from ctypes import wintypes
 import glob
+import hashlib
 import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
 import re
+import shutil
+import sqlite3
 import ssl
+import subprocess
 import sys
+import tempfile
+import time
 import urllib.request
 from datetime import datetime
 import zoneinfo
@@ -29,7 +38,8 @@ import psutil
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG_PATH = os.path.join(BASE_DIR, "rules.json")
 
-LOG_DIR = os.path.expanduser(r"~\.gemini\antigravity\logs")
+APP_DATA_DIR = os.path.expanduser(r"~\.gemini\antigravity")
+LOG_DIR = os.path.join(APP_DATA_DIR, "logs")
 os.makedirs(LOG_DIR, exist_ok=True)
 LOG_FILE = os.path.join(LOG_DIR, "auto_rename.log")
 
@@ -40,17 +50,25 @@ _log_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(messa
 logging.basicConfig(level=logging.INFO, handlers=[_log_handler])
 logger = logging.getLogger("AntigravityRenamer")
 
-PB_PATH = os.path.expanduser(r"~\.gemini\antigravity\agyhub_summaries_proto.pb")
-BRAIN_DIR = os.path.expanduser(r"~\.gemini\antigravity\brain")
-DAEMON_DIR = os.path.expanduser(r"~\.gemini\antigravity\daemon")
+PB_PATH = os.path.join(APP_DATA_DIR, "agyhub_summaries_proto.pb")
+DB_PATH = os.path.join(APP_DATA_DIR, "conversation_summaries.db")
+ANNOTATIONS_DIR = os.path.join(APP_DATA_DIR, "annotations")
+BRAIN_DIR = os.path.join(APP_DATA_DIR, "brain")
+DAEMON_DIR = os.path.join(APP_DATA_DIR, "daemon")
+STATE_DIR = os.path.join(APP_DATA_DIR, "plugin_data", "antigravity-convo-renamer", "threads")
 
 UUID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
 PLACEHOLDER_TITLES = {"new conversation", "new chat", "untitled"}
+CONFIRMATION_WORDS = {
+    "好", "好的", "可以", "收到", "谢谢", "继续", "嗯", "行",
+    "ok", "okay", "thanks", "thank you", "continue", "yes", "yep",
+}
 MUTEX_NAME = "Local\\AntigravityAutoConvoRename"
 ERROR_ALREADY_EXISTS = 183
 
 DEFAULT_MAX_CJK_UNITS = 20
 DEFAULT_MAX_ENG_CHARS = 15
+DEFAULT_LLM_MODEL = "gemini-4-hydrogen-low"
 
 DEFAULT_TECH_ALLOWLIST = {
     "API", "UI", "UX", "APK", "MCP", "FASTMCP", "JSON", "RPC", "HTTP", "HTTPS",
@@ -237,6 +255,9 @@ def load_rules_config(config_path=None):
         "tz": datetime.now().astimezone().tzinfo,
         "max_cjk_units": DEFAULT_MAX_CJK_UNITS,
         "max_eng_chars": DEFAULT_MAX_ENG_CHARS,
+        "llm_mode": "auto",  # auto | off
+        "llm_model": DEFAULT_LLM_MODEL,
+        "agy_bin": None,
         "tech_allowlist": set(DEFAULT_TECH_ALLOWLIST),
         "semantic_patterns": [],
         "workspace_rules": [],
@@ -253,6 +274,12 @@ def load_rules_config(config_path=None):
                 cfg["max_cjk_units"] = data["max_cjk_units"]
             if isinstance(data.get("max_eng_chars"), int) and data["max_eng_chars"] >= 8:
                 cfg["max_eng_chars"] = data["max_eng_chars"]
+            if data.get("llm_mode") in ("auto", "off"):
+                cfg["llm_mode"] = data["llm_mode"]
+            if isinstance(data.get("llm_model"), str) and data["llm_model"].strip():
+                cfg["llm_model"] = data["llm_model"].strip()
+            if isinstance(data.get("agy_bin"), str) and data["agy_bin"].strip():
+                cfg["agy_bin"] = data["agy_bin"].strip()
             extra_allow = data.get("tech_allowlist") or []
             cfg["tech_allowlist"].update(str(x).upper() for x in extra_allow if x)
             custom_map = data.get("custom_translations") or {}
@@ -362,7 +389,6 @@ def discover_language_server_candidates():
     candidates = []
     seen = set()
 
-    # 1. Primary: daemon/hub_*.json (Antigravity 2.34+), newest first, verified against live PID & loopback socket
     if os.path.isdir(DAEMON_DIR):
         hub_files = sorted(
             glob.glob(os.path.join(DAEMON_DIR, "hub_*.json")),
@@ -397,7 +423,6 @@ def discover_language_server_candidates():
             except (OSError, ValueError, psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
 
-    # 2. Fallback: legacy CLI --csrf_token (< 2.34)
     for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
             name = (proc.info["name"] or "").lower()
@@ -439,37 +464,121 @@ def probe_language_server(opener):
     return None, None, None
 
 
-def get_user_prompts(cid, max_inputs=4, max_lines=300):
-    """Retrieve initial user prompts from transcript on disk without reading multi-MB files in full."""
-    if not UUID_RE.fullmatch(cid or "") or not os.path.isdir(BRAIN_DIR):
+def _state_file(cid, state_dir=None):
+    return os.path.join(state_dir or STATE_DIR, f"{cid}.json")
+
+
+def read_thread_state(cid, state_dir=None):
+    path = _state_file(cid, state_dir)
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_thread_state(cid, state, state_dir=None):
+    path = _state_file(cid, state_dir)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".state-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def _is_archived_pbtxt(cid, annotations_dir=None):
+    path = os.path.join(annotations_dir or ANNOTATIONS_DIR, f"{cid}.pbtxt")
+    if not os.path.isfile(path):
+        return False
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            return bool(re.search(r"(?:^|\s)archived:\s*true\b", f.read()))
+    except OSError:
+        return False
+
+
+def _extract_user_text(raw):
+    if not raw:
         return ""
-    t_path = os.path.join(BRAIN_DIR, cid, ".system_generated", "logs", "transcript.jsonl")
+    m = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", raw)
+    text = m.group(1) if m else raw
+    for tag in (
+        "ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE", "SYSTEM_MESSAGE",
+        "in-app-browser-context", "environment_context", "recommended_plugins",
+        "skills_instructions", "app-context",
+    ):
+        text = re.sub(rf"<{tag}\b[^>]*>[\s\S]*?</{tag}>", "", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    return re.split(
+        r"The current local time is:|The user changed setting|@\[conversation:",
+        text,
+    )[0].strip()
+
+
+def read_transcript_user_turns(cid, max_lines=500, brain_dir=None):
+    """Extract clean explicit user turns as [{'id': ..., 'text': ...}] from transcript.jsonl."""
+    if not UUID_RE.fullmatch(cid or ""):
+        return []
+    b_dir = brain_dir or BRAIN_DIR
+    t_path = os.path.join(b_dir, cid, ".system_generated", "logs", "transcript.jsonl")
     if not os.path.isfile(t_path):
-        return ""
-    prompts = []
+        return []
+    turns = []
     try:
         with open(t_path, "r", encoding="utf-8", errors="ignore") as f:
             for idx, line in enumerate(f):
                 if idx >= max_lines:
                     break
                 try:
-                    data = json.loads(line)
+                    entry = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if data.get("type") == "USER_INPUT":
-                    content = data.get("content", "")
-                    content = re.sub(r"<[^>]+>", "", content)
-                    clean = re.split(
-                        r"The current local time is:|The user changed setting|@\[conversation:",
-                        content,
-                    )[0].strip()
-                    if clean:
-                        prompts.append(clean)
-                    if len(prompts) >= max_inputs:
-                        break
+                if entry.get("type") == "USER_INPUT" and entry.get("source") in ("USER_EXPLICIT", None, "USER"):
+                    cleaned = _extract_user_text(entry.get("content", ""))
+                    if cleaned:
+                        step_idx = entry.get("step_index")
+                        turns.append({
+                            "id": str(step_idx) if step_idx is not None else str(len(turns)),
+                            "text": cleaned,
+                        })
     except OSError:
-        return ""
-    return "\n".join(prompts)
+        return []
+    return turns
+
+
+def get_user_prompts(cid, max_inputs=4, max_lines=300, brain_dir=None):
+    """Retrieve initial user prompts from transcript on disk."""
+    turns = read_transcript_user_turns(cid, max_lines=max_lines, brain_dir=brain_dir)
+    return "\n".join(t["text"] for t in turns[:max_inputs])
+
+
+def compute_turns_fingerprint(turns, recent_n=5):
+    """Compute SHA-256 fingerprint over recent explicit user turns."""
+    selected = turns[-recent_n:]
+    payload = json.dumps(selected, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def is_confirmation_only_turn(turns, state):
+    """Return True if all new turns since last_turn_id are pure confirmation words."""
+    last_id = state.get("last_turn_id")
+    if not last_id:
+        return False
+    idx = next((i for i, t in enumerate(turns) if t["id"] == last_id), None)
+    if idx is None:
+        return False
+    pending = turns[idx + 1 :]
+    if not pending or len(pending) + state.get("confirmation_skips", 0) > 2:
+        return False
+    return all(t["text"].strip(" \t\r\n.!。！").casefold() in CONFIRMATION_WORDS for t in pending)
 
 
 def display_units(text):
@@ -558,6 +667,76 @@ def _has_incomplete_translation(res, allowlist):
         return False
     remaining_words = re.findall(r"[a-zA-Z]{2,}", res)
     return any(w.upper() not in allowlist for w in remaining_words)
+
+
+def _find_agy_cli(explicit=None):
+    """Locate agy CLI if installed; returns None when absent."""
+    candidates = [explicit] if explicit else [
+        shutil.which("agy"),
+        os.path.expanduser(r"~\.local\bin\agy"),
+        os.path.expanduser(r"~\.gemini\antigravity\bin\agy.cmd"),
+        os.path.expanduser(r"~\.gemini\antigravity\bin\agy.exe"),
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _llm_summarize_theme(current_title, turns, cfg):
+    """Optionally summarize conversation theme via `agy -p --model gemini-4-hydrogen-low`."""
+    if cfg.get("llm_mode") != "auto" or not turns:
+        return None
+    agy_bin = _find_agy_cli(cfg.get("agy_bin"))
+    if not agy_bin:
+        return None
+    recent_snippets = [t["text"][:400] for t in turns[-5:]]
+    prompt = (
+        "Summarize the core topic of these user messages into one concise Chinese title "
+        "(<= 9 Chinese characters, or <= 15 ASCII chars if purely technical). "
+        "Keep existing topic if already accurate (`action: keep`). "
+        "Return strict JSON only: {\"action\":\"keep\"|\"rename\",\"theme\":\"...\"}.\n\n"
+        f"Current title: {current_title}\n"
+        f"Messages: {json.dumps(recent_snippets, ensure_ascii=False)}"
+    )
+    env = os.environ.copy()
+    env["AGY_RENAMER_WORKER"] = "1"
+    for k in (
+        "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_TRAJECTORY_ID",
+        "ANTIGRAVITY_PROJECT_ID", "ANTIGRAVITY_APP_DATA_DIR",
+        "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN",
+    ):
+        env.pop(k, None)
+    try:
+        with tempfile.TemporaryDirectory(prefix="agy-renamer-") as tmp:
+            proc = subprocess.run(
+                [
+                    agy_bin, "-p", prompt,
+                    "--model", cfg.get("llm_model", DEFAULT_LLM_MODEL),
+                    "--disable-slash-commands", "--sandbox",
+                    "--output-format", "json", "--print-timeout", "30s",
+                ],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                timeout=35,
+            )
+        if proc.returncode != 0:
+            return None
+        envelope = json.loads((proc.stdout or "").strip() or "{}")
+        if envelope.get("status") != "SUCCESS":
+            return None
+        inner = json.loads(envelope.get("response") or "{}")
+        if inner.get("action") == "keep":
+            return None
+        theme = str(inner.get("theme") or "").strip()
+        if theme:
+            return compact_chinese_or_mixed(theme, cfg["max_cjk_units"])
+    except Exception as exc:
+        logger.debug("Optional agy LLM fallback skipped: %s", exc)
+    return None
 
 
 def translate_and_compact(raw_title, cfg=None):
@@ -662,7 +841,7 @@ def match_workspace_rule(proj_info, curr_name, prompt, workspace_rules):
     return False, None
 
 
-def _extract_conversation_record(val):
+def _extract_pb_record(val):
     """Extract metadata from one protobuf entry safely."""
     sub = parse_proto(val)
     cid = ""
@@ -698,7 +877,6 @@ def _extract_conversation_record(val):
                     proj_parts.append(pval.decode("utf-8", errors="ignore"))
                 elif pf_num == 1 and pw_type == 2:
                     for wf_num, ww_type, wval in parse_proto(pval):
-                        # Field 3 is a nested proto message; only decode string fields 1 & 2
                         if wf_num in (1, 2) and ww_type == 2:
                             proj_parts.append(wval.decode("utf-8", errors="ignore"))
 
@@ -710,8 +888,112 @@ def _extract_conversation_record(val):
     }
 
 
-def run_rename_pass(dry_run=False, config_path=None):
-    """Execute one rename pass. Returns (renamed_count, skipped_count, ok)."""
+def load_conversations(db_path=None, pb_path=None, annotations_dir=None, target_cid=None):
+    """
+    Merge read-only SQLite conversation_summaries.db (subagent/project_id metadata)
+    with agyhub_summaries_proto.pb (creation timestamps & fallback titles).
+    """
+    db_file = db_path or DB_PATH
+    pb_file = pb_path or PB_PATH
+    records = {}
+
+    if os.path.isfile(pb_file):
+        try:
+            with open(pb_file, "rb") as f:
+                raw = f.read()
+            for f_num, w_type, val in parse_proto(raw):
+                if f_num != 1 or w_type != 2:
+                    continue
+                rec = _extract_pb_record(val)
+                if rec:
+                    records[rec["cid"]] = {
+                        **rec,
+                        "project_id": "",
+                        "is_subagent": False,
+                        "archived": False,
+                    }
+        except OSError as exc:
+            logger.warning("Failed reading protobuf %s: %s", pb_file, exc)
+
+    if os.path.isfile(db_file):
+        try:
+            conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=2.0)
+            try:
+                query = (
+                    "SELECT conversation_id, title, workspace_uris, project_id, "
+                    "parent_conversation_id, nesting_depth "
+                    "FROM conversation_summaries"
+                )
+                params = ()
+                if target_cid:
+                    query += " WHERE conversation_id = ?"
+                    params = (target_cid,)
+                for cid, title, ws_json, proj_id, parent_id, depth in conn.execute(query, params).fetchall():
+                    ws_list = []
+                    try:
+                        parsed = json.loads(ws_json or "[]")
+                        if isinstance(parsed, list):
+                            ws_list = [str(x) for x in parsed if isinstance(x, str)]
+                    except ValueError:
+                        pass
+                    existing = records.get(cid, {})
+                    records[cid] = {
+                        "cid": cid,
+                        "curr_name": existing.get("curr_name") or (title or "").strip(),
+                        "created_sec": existing.get("created_sec", 0),
+                        "proj_info": existing.get("proj_info") or " ".join(ws_list),
+                        "project_id": proj_id or "",
+                        "is_subagent": bool(parent_id) or int(depth or 0) > 0,
+                        "archived": _is_archived_pbtxt(cid, annotations_dir),
+                    }
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            logger.warning("SQLite read fallback to protobuf only: %s", exc)
+
+    if target_cid:
+        rec = records.get(target_cid)
+        return [rec] if rec else []
+    return list(records.values())
+
+
+def resolve_project_conflict(candidate, cid, project_id, project_titles):
+    """Disambiguate duplicate titles within the same project_id without exceeding budget."""
+    existing = project_titles.get(project_id, {})
+    conflict_owners = existing.get(candidate, set()) - {cid}
+    if not conflict_owners:
+        return candidate
+    for idx in range(2, 20):
+        alt = f"{candidate}-{idx}"
+        if not (existing.get(alt, set()) - {cid}):
+            return alt
+    return candidate
+
+
+def _build_project_title_index(records):
+    index = {}
+    for rec in records:
+        if rec.get("is_subagent") or rec.get("archived"):
+            continue
+        pid = rec.get("project_id") or rec.get("proj_info") or ""
+        title = rec.get("curr_name") or ""
+        if pid and title:
+            index.setdefault(pid, {}).setdefault(title, set()).add(rec["cid"])
+    return index
+
+
+def run_rename_pass(
+    dry_run=False,
+    config_path=None,
+    target_cid=None,
+    *,
+    db_path=None,
+    pb_path=None,
+    annotations_dir=None,
+    brain_dir=None,
+    state_dir=None,
+):
+    """Execute one rename pass (full scan or single conversation). Returns (renamed, skipped, ok)."""
     cfg = load_rules_config(config_path)
 
     ctx = ssl.create_default_context()
@@ -724,16 +1006,13 @@ def run_rename_pass(dry_run=False, config_path=None):
         logger.warning("Language server discovery failed (no verified live hub/CLI endpoint).")
         return 0, 0, False
 
-    if not os.path.exists(PB_PATH):
-        logger.warning("Summaries protobuf not found: %s", PB_PATH)
+    all_records = load_conversations(db_path=db_path, pb_path=pb_path, annotations_dir=annotations_dir)
+    if not all_records:
+        logger.warning("No conversation records found in SQLite or protobuf.")
         return 0, 0, False
 
-    try:
-        with open(PB_PATH, "rb") as f:
-            raw = f.read()
-    except OSError as exc:
-        logger.error("Failed reading protobuf %s: %s", PB_PATH, exc)
-        return 0, 0, False
+    project_titles = _build_project_title_index(all_records)
+    targets = [r for r in all_records if r["cid"] == target_cid] if target_cid else all_records
 
     headers = {
         "Content-Type": "application/json",
@@ -745,36 +1024,61 @@ def run_rename_pass(dry_run=False, config_path=None):
     renamed_count = 0
     skipped_count = 0
 
-    for f_num, w_type, val in parse_proto(raw):
-        if f_num != 1 or w_type != 2:
-            continue
-        rec = _extract_conversation_record(val)
-        if not rec:
-            continue
-
+    for rec in targets:
         cid = rec["cid"]
         curr_name = rec["curr_name"]
         created_sec = rec["created_sec"]
         proj_info = rec["proj_info"]
+        proj_key = rec.get("project_id") or proj_info
+
+        if rec.get("is_subagent") or rec.get("archived"):
+            skipped_count += 1
+            continue
 
         if not curr_name or curr_name.lower() in PLACEHOLDER_TITLES:
             skipped_count += 1
             continue
 
-        handled, ws_title = match_workspace_rule(
-            proj_info, curr_name, "", cfg["workspace_rules"]
-        )
+        state = read_thread_state(cid, state_dir)
+        if state.get("locked"):
+            skipped_count += 1
+            continue
+
+        # Manual title protection: lock automatically if user edited title after baseline was set
+        established = bool(state.get("last_generated_title") or state.get("last_fingerprint"))
+        if established and "last_seen_title" in state and state["last_seen_title"] != curr_name:
+            if not dry_run:
+                state.update(locked=True, lock_reason="manual_title", last_seen_title=curr_name)
+                write_thread_state(cid, state, state_dir)
+            logger.info("Manual rename detected; locked conversation %s ('%s')", cid[:8], curr_name)
+            skipped_count += 1
+            continue
+
+        handled, ws_title = match_workspace_rule(proj_info, curr_name, "", cfg["workspace_rules"])
         if handled:
             if not ws_title:
-                prompt = get_user_prompts(cid)
-                _, ws_title = match_workspace_rule(
-                    proj_info, curr_name, prompt, cfg["workspace_rules"]
-                )
+                prompt = get_user_prompts(cid, brain_dir=brain_dir)
+                _, ws_title = match_workspace_rule(proj_info, curr_name, prompt, cfg["workspace_rules"])
             if not ws_title or ws_title == curr_name:
                 skipped_count += 1
                 continue
             new_name = ws_title
+            turns = []
+            fp = state.get("last_fingerprint", "")
+            latest_id = state.get("last_turn_id")
         else:
+            turns = read_transcript_user_turns(cid, brain_dir=brain_dir)
+            fp = compute_turns_fingerprint(turns) if turns else ""
+            latest_id = turns[-1]["id"] if turns else None
+
+            if target_cid and fp and state.get("last_fingerprint") == fp:
+                skipped_count += 1
+                continue
+
+            if target_cid and turns and is_confirmation_only_turn(turns, state):
+                skipped_count += 1
+                continue
+
             if created_sec:
                 dt = datetime.fromtimestamp(created_sec, tz=cfg["tz"])
                 mmdd = dt.strftime("%m%d")
@@ -795,6 +1099,15 @@ def run_rename_pass(dry_run=False, config_path=None):
                 new_name = f"{existing_mmdd}｜{new_theme}"
             else:
                 new_theme = translate_and_compact(curr_name, cfg)
+                # Optional lightweight LLM fallback when static dictionary leaves raw English & agy CLI exists
+                if (
+                    not re.search(r"[\u4e00-\u9fff]", new_theme)
+                    and turns
+                    and cfg.get("llm_mode") == "auto"
+                ):
+                    llm_theme = _llm_summarize_theme(curr_name, turns, cfg)
+                    if llm_theme:
+                        new_theme = llm_theme
                 if not new_theme or new_theme.lower() in ("hi", "hello", ""):
                     skipped_count += 1
                     continue
@@ -803,6 +1116,11 @@ def run_rename_pass(dry_run=False, config_path=None):
             if new_name == curr_name:
                 skipped_count += 1
                 continue
+
+        new_name = resolve_project_conflict(new_name, cid, proj_key, project_titles)
+        if new_name == curr_name:
+            skipped_count += 1
+            continue
 
         if dry_run:
             msg = f"[DRY-RUN] '{curr_name}' -> '{new_name}' (ID: {cid[:8]})"
@@ -829,6 +1147,16 @@ def run_rename_pass(dry_run=False, config_path=None):
                 if resp.status == 200 and '"error"' not in body.lower():
                     logger.info("Renamed: '%s' -> '%s' (ID: %s)", curr_name, new_name, cid[:8])
                     renamed_count += 1
+                    if proj_key:
+                        project_titles.setdefault(proj_key, {}).setdefault(new_name, set()).add(cid)
+                    state.update(
+                        last_seen_title=new_name,
+                        last_generated_title=new_name,
+                        last_fingerprint=fp or state.get("last_fingerprint", ""),
+                        last_turn_id=latest_id or state.get("last_turn_id"),
+                        updated_at=int(time.time()),
+                    )
+                    write_thread_state(cid, state, state_dir)
                 else:
                     logger.warning("Failed HTTP %s for ID %s: %s", resp.status, cid[:8], body[:200])
         except Exception as exc:
@@ -842,6 +1170,67 @@ def run_rename_pass(dry_run=False, config_path=None):
             skipped_count,
         )
     return renamed_count, skipped_count, True
+
+
+def dispatch_stop_hook(config_path=None):
+    """Non-blocking Stop Hook entrypoint: spawn detached worker for conversationId and print {}."""
+    if os.environ.get("AGY_RENAMER_WORKER") == "1":
+        if sys.stdout:
+            print("{}")
+        return 0
+    try:
+        raw = sys.stdin.read(1024 * 1024) if sys.stdin else ""
+        if not raw.strip():
+            print("{}")
+            return 0
+        event = json.loads(raw)
+        if event.get("hookEventName") and event["hookEventName"] != "Stop":
+            print("{}")
+            return 0
+        if event.get("continuationActive") or event.get("fullyIdle") is False:
+            print("{}")
+            return 0
+        if str(event.get("terminationReason") or "") in ("USER_CANCELED", "ERROR", "TERMINAL_CUSTOM_HOOK"):
+            print("{}")
+            return 0
+        cid = str(event.get("conversationId") or "")
+        if not UUID_RE.fullmatch(cid):
+            print("{}")
+            return 0
+
+        env = os.environ.copy()
+        env["AGY_RENAMER_WORKER"] = "1"
+        for k in (
+            "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_TRAJECTORY_ID",
+            "ANTIGRAVITY_PROJECT_ID", "ANTIGRAVITY_APP_DATA_DIR",
+            "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN",
+        ):
+            env.pop(k, None)
+
+        cmd = [sys.executable, os.path.abspath(__file__), "--cid", cid, "--delay", "1.2"]
+        if config_path:
+            cmd.extend(["--config", config_path])
+
+        popen_kwargs = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "env": env,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+        subprocess.Popen(cmd, **popen_kwargs)
+    except Exception as exc:
+        logger.debug("Stop hook dispatch ignored error: %s", exc)
+    if sys.stdout:
+        print("{}")
+    return 0
 
 
 def _get_kernel32():
@@ -869,19 +1258,52 @@ def _acquire_single_instance_mutex():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Auto-rename Antigravity sidebar conversations.")
+    parser.add_argument("command", nargs="?", choices=["hook"], help="Optional hook subcommand.")
     parser.add_argument("--dry-run", action="store_true", help="Simulate renames without calling write RPCs.")
     parser.add_argument("--config", help="Optional path to custom rules.json file.")
+    parser.add_argument("--cid", help="Process only a specific conversation UUID.")
+    parser.add_argument("--delay", type=float, default=0.0, help="Optional delay seconds before running.")
+    parser.add_argument("--lock", metavar="CID", help="Lock a conversation ID against auto-renaming.")
+    parser.add_argument("--unlock", metavar="CID", help="Unlock a conversation ID for auto-renaming.")
     args = parser.parse_args(argv)
 
+    if args.command == "hook":
+        return dispatch_stop_hook(args.config)
+
+    if args.lock:
+        if not UUID_RE.fullmatch(args.lock):
+            print("Invalid UUID")
+            return 2
+        st = read_thread_state(args.lock)
+        st.update(locked=True, lock_reason="manual_cli", updated_at=int(time.time()))
+        write_thread_state(args.lock, st)
+        print(f"Locked {args.lock}")
+        return 0
+
+    if args.unlock:
+        if not UUID_RE.fullmatch(args.unlock):
+            print("Invalid UUID")
+            return 2
+        st = read_thread_state(args.unlock)
+        st.update(locked=False, lock_reason="", updated_at=int(time.time()))
+        write_thread_state(args.unlock, st)
+        print(f"Unlocked {args.unlock}")
+        return 0
+
+    if args.delay > 0:
+        time.sleep(min(args.delay, 5.0))
+
     mutex = None
-    if not args.dry_run:
+    if not args.dry_run and not args.cid:
         mutex = _acquire_single_instance_mutex()
         if mutex is False:
             logger.info("Another AntigravityRenamer instance is already running; exiting.")
             return 0
 
     try:
-        renamed, skipped, ok = run_rename_pass(dry_run=args.dry_run, config_path=args.config)
+        renamed, skipped, ok = run_rename_pass(
+            dry_run=args.dry_run, config_path=args.config, target_cid=args.cid
+        )
         if sys.stdout:
             print(f"AutoRename finished (dry_run={args.dry_run}). Renamed: {renamed}, Skipped: {skipped}, OK: {ok}")
         return 0 if ok else 1
