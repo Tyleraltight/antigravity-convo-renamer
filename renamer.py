@@ -673,6 +673,7 @@ def _find_agy_cli(explicit=None):
     """Locate agy CLI if installed; returns None when absent."""
     candidates = [explicit] if explicit else [
         shutil.which("agy"),
+        os.path.expandvars(r"%LOCALAPPDATA%\agy\bin\agy.exe"),
         os.path.expanduser(r"~\.local\bin\agy"),
         os.path.expanduser(r"~\.gemini\antigravity\bin\agy.cmd"),
         os.path.expanduser(r"~\.gemini\antigravity\bin\agy.exe"),
